@@ -12,27 +12,27 @@ output "distribution_domain_name" {
 
 output "chat_endpoint" {
   description = "Streaming Function URL for the chat Lambda"
-  value       = module.chat.function_url
+  value       = try(module.chat[0].function_url, null)
 }
 
 output "chat_function_name" {
   description = "Chat Lambda name (gha-deploy-chat targets this)"
-  value       = module.chat.function_name
+  value       = try(module.chat[0].function_name, null)
 }
 
 output "contact_endpoint" {
   description = "Function URL for the contact Lambda (reached in production via /api/contact)"
-  value       = module.contact.function_url
+  value       = try(module.contact[0].function_url, null)
 }
 
 output "contact_function_name" {
   description = "Contact Lambda name (gha-deploy-contact targets this)"
-  value       = module.contact.function_name
+  value       = try(module.contact[0].function_name, null)
 }
 
 output "contact_from_address" {
   description = "Verified SES address the contact form sends from"
-  value       = module.contact.from_address
+  value       = try(module.contact[0].from_address, null)
 }
 
 output "budget_id" {
@@ -57,5 +57,5 @@ output "ops_sns_topic_arn" {
 
 output "waf_web_acl_arn" {
   description = "ARN of the edge WAF Web ACL associated with the distribution"
-  value       = module.waf.web_acl_arn
+  value       = try(module.waf[0].web_acl_arn, null)
 }

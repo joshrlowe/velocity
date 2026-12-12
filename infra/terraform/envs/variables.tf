@@ -14,6 +14,12 @@ variable "dns_delegated" {
   default     = false
 }
 
+variable "serve_origin" {
+  description = "See modules/cdn. False retires CloudFront, S3, Lambda, WAF, and ACM for this env and keeps the public DNS record."
+  type        = bool
+  default     = true
+}
+
 variable "apex_external_ipv4" {
   description = "See modules/cdn — point the apex + www A records at an outside host (v1 on Vercel) instead of CloudFront"
   type        = string

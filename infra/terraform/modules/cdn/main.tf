@@ -6,17 +6,22 @@ locals {
   # only the A records and point them at that IP; AAAA aliases are dropped.
   serve_external      = var.apex_external_ipv4 != ""
   domain_record_types = var.dns_delegated ? (local.serve_external ? ["A"] : ["A", "AAAA"]) : []
+  # 1 while this environment still has a CloudFront origin; 0 retires it.
+  # The Route53 records below stay at their current addresses either way.
+  origin_count = var.serve_origin ? 1 : 0
 }
 
 data "aws_caller_identity" "current" {}
 
 # --- Private origin bucket --------------------------------------------------
 resource "aws_s3_bucket" "site" {
+  count  = local.origin_count
   bucket = local.bucket_name
 }
 
 resource "aws_s3_bucket_public_access_block" "site" {
-  bucket                  = aws_s3_bucket.site.id
+  count                   = local.origin_count
+  bucket                  = aws_s3_bucket.site[0].id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -24,14 +29,16 @@ resource "aws_s3_bucket_public_access_block" "site" {
 }
 
 resource "aws_s3_bucket_ownership_controls" "site" {
-  bucket = aws_s3_bucket.site.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.site[0].id
   rule {
     object_ownership = "BucketOwnerEnforced"
   }
 }
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "site" {
-  bucket = aws_s3_bucket.site.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.site[0].id
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
@@ -40,14 +47,16 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "site" {
 }
 
 resource "aws_s3_bucket_versioning" "site" {
-  bucket = aws_s3_bucket.site.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.site[0].id
   versioning_configuration {
     status = "Enabled"
   }
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "site" {
-  bucket = aws_s3_bucket.site.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.site[0].id
   rule {
     id     = "expire-noncurrent"
     status = "Enabled"
@@ -60,6 +69,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "site" {
 
 # --- Origin Access Control + bucket policy ----------------------------------
 resource "aws_cloudfront_origin_access_control" "site" {
+  count                             = local.origin_count
   name                              = "jlowe-ai-${var.environment}-oac"
   origin_access_control_origin_type = "s3"
   signing_behavior                  = "always"
@@ -69,6 +79,7 @@ resource "aws_cloudfront_origin_access_control" "site" {
 # OAC for the chat Lambda Function URL — only this distribution (SigV4-signed)
 # can invoke it, so the Function URL is never publicly reachable.
 resource "aws_cloudfront_origin_access_control" "chat" {
+  count                             = local.origin_count
   name                              = "jlowe-ai-${var.environment}-chat-oac"
   origin_access_control_origin_type = "lambda"
   signing_behavior                  = "always"
@@ -77,6 +88,7 @@ resource "aws_cloudfront_origin_access_control" "chat" {
 
 # Same arrangement for the contact-form Lambda Function URL.
 resource "aws_cloudfront_origin_access_control" "contact" {
+  count                             = local.origin_count
   name                              = "jlowe-ai-${var.environment}-contact-oac"
   origin_access_control_origin_type = "lambda"
   signing_behavior                  = "always"
@@ -84,11 +96,12 @@ resource "aws_cloudfront_origin_access_control" "contact" {
 }
 
 data "aws_iam_policy_document" "bucket" {
+  count = local.origin_count
   statement {
     sid       = "AllowCloudFrontRead"
     effect    = "Allow"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.site.arn}/*"]
+    resources = ["${aws_s3_bucket.site[0].arn}/*"]
     principals {
       type        = "Service"
       identifiers = ["cloudfront.amazonaws.com"]
@@ -96,14 +109,15 @@ data "aws_iam_policy_document" "bucket" {
     condition {
       test     = "StringEquals"
       variable = "AWS:SourceArn"
-      values   = [aws_cloudfront_distribution.site.arn]
+      values   = [aws_cloudfront_distribution.site[0].arn]
     }
   }
 }
 
 resource "aws_s3_bucket_policy" "site" {
-  bucket = aws_s3_bucket.site.id
-  policy = data.aws_iam_policy_document.bucket.json
+  count  = local.origin_count
+  bucket = aws_s3_bucket.site[0].id
+  policy = data.aws_iam_policy_document.bucket[0].json
 }
 
 # --- Caching ----------------------------------------------------------------
@@ -125,6 +139,7 @@ data "aws_cloudfront_origin_request_policy" "all_viewer_except_host" {
 
 # HTML + everything else: revalidate against the origin (origin sends no-cache).
 resource "aws_cloudfront_cache_policy" "html" {
+  count       = local.origin_count
   name        = "jlowe-ai-${var.environment}-html"
   min_ttl     = 0
   default_ttl = 0
@@ -146,7 +161,8 @@ resource "aws_cloudfront_cache_policy" "html" {
 
 # --- Security headers -------------------------------------------------------
 resource "aws_cloudfront_response_headers_policy" "site" {
-  name = "jlowe-ai-${var.environment}-headers"
+  count = local.origin_count
+  name  = "jlowe-ai-${var.environment}-headers"
 
   security_headers_config {
     content_security_policy {
@@ -216,6 +232,7 @@ resource "aws_cloudfront_response_headers_policy" "site" {
 
 # --- URL-rewrite function ---------------------------------------------------
 resource "aws_cloudfront_function" "url_rewrite" {
+  count   = local.origin_count
   name    = "jlowe-ai-${var.environment}-url-rewrite"
   runtime = "cloudfront-js-2.0"
   publish = true
@@ -252,7 +269,9 @@ locals {
 }
 
 resource "aws_acm_certificate" "site" {
-  for_each    = var.dns_delegated ? toset([local.cert_key]) : toset([])
+  # serve_origin false drops the cert without changing its address on prod,
+  # where dns_delegated and serve_origin are both true and the key stays "1".
+  for_each    = var.dns_delegated && var.serve_origin ? toset([local.cert_key]) : toset([])
   domain_name = var.domain_name
   # www SAN so TLS for www.<domain> validates (it 301s to the apex — see the
   # url-rewrite function + www_alias records). create_before_destroy means
@@ -266,13 +285,17 @@ resource "aws_acm_certificate" "site" {
 }
 
 resource "aws_route53_record" "cert_validation" {
-  for_each = var.dns_delegated ? {
-    for o in aws_acm_certificate.site[local.cert_key].domain_validation_options : o.domain_name => {
+  # Iterate the cert map so an empty set (origin retired) plans as zero
+  # records. Keys stay the validated domain names, matching existing state.
+  for_each = {
+    for o in flatten([
+      for cert in aws_acm_certificate.site : cert.domain_validation_options
+      ]) : o.domain_name => {
       name   = o.resource_record_name
       type   = o.resource_record_type
       record = o.resource_record_value
     }
-  } : {}
+  }
 
   zone_id         = var.zone_id
   name            = each.value.name
@@ -283,13 +306,14 @@ resource "aws_route53_record" "cert_validation" {
 }
 
 resource "aws_acm_certificate_validation" "site" {
-  count                   = var.dns_delegated ? 1 : 0
-  certificate_arn         = aws_acm_certificate.site[local.cert_key].arn
+  count                   = length(aws_acm_certificate.site) > 0 ? 1 : 0
+  certificate_arn         = try(one([for cert in aws_acm_certificate.site : cert.arn]), "")
   validation_record_fqdns = [for r in aws_route53_record.cert_validation : r.fqdn]
 }
 
 # --- Distribution -----------------------------------------------------------
 resource "aws_cloudfront_distribution" "site" {
+  count               = local.origin_count
   enabled             = true
   default_root_object = "index.html"
   http_version        = "http2and3"
@@ -305,15 +329,15 @@ resource "aws_cloudfront_distribution" "site" {
   web_acl_id = var.waf_web_acl_arn
 
   origin {
-    domain_name              = aws_s3_bucket.site.bucket_regional_domain_name
+    domain_name              = aws_s3_bucket.site[0].bucket_regional_domain_name
     origin_id                = "s3-${local.bucket_name}"
-    origin_access_control_id = aws_cloudfront_origin_access_control.site.id
+    origin_access_control_id = aws_cloudfront_origin_access_control.site[0].id
   }
 
   origin {
     domain_name              = var.chat_function_url_host
     origin_id                = "lambda-chat-${var.environment}"
-    origin_access_control_id = aws_cloudfront_origin_access_control.chat.id
+    origin_access_control_id = aws_cloudfront_origin_access_control.chat[0].id
     custom_origin_config {
       http_port              = 80
       https_port             = 443
@@ -325,7 +349,7 @@ resource "aws_cloudfront_distribution" "site" {
   origin {
     domain_name              = var.contact_function_url_host
     origin_id                = "lambda-contact-${var.environment}"
-    origin_access_control_id = aws_cloudfront_origin_access_control.contact.id
+    origin_access_control_id = aws_cloudfront_origin_access_control.contact[0].id
     custom_origin_config {
       http_port              = 80
       https_port             = 443
@@ -340,12 +364,12 @@ resource "aws_cloudfront_distribution" "site" {
     allowed_methods            = ["GET", "HEAD"]
     cached_methods             = ["GET", "HEAD"]
     compress                   = true
-    cache_policy_id            = aws_cloudfront_cache_policy.html.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    cache_policy_id            = aws_cloudfront_cache_policy.html[0].id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site[0].id
 
     function_association {
       event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.url_rewrite.arn
+      function_arn = aws_cloudfront_function.url_rewrite[0].arn
     }
   }
 
@@ -357,7 +381,7 @@ resource "aws_cloudfront_distribution" "site" {
     cached_methods             = ["GET", "HEAD"]
     compress                   = true
     cache_policy_id            = data.aws_cloudfront_cache_policy.optimized.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site[0].id
   }
 
   ordered_cache_behavior {
@@ -368,7 +392,7 @@ resource "aws_cloudfront_distribution" "site" {
     cached_methods             = ["GET", "HEAD"]
     compress                   = true
     cache_policy_id            = data.aws_cloudfront_cache_policy.optimized.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site[0].id
   }
 
   # Streaming chat → the Lambda Function URL origin. Same-origin (so CSP
@@ -384,7 +408,7 @@ resource "aws_cloudfront_distribution" "site" {
     compress                   = false
     cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
     origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.all_viewer_except_host.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site[0].id
   }
 
   # Contact form → the buffered contact Lambda Function URL. Same-origin (so CSP
@@ -401,7 +425,7 @@ resource "aws_cloudfront_distribution" "site" {
     compress                   = true
     cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
     origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.all_viewer_except_host.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site[0].id
   }
 
   # An OAC'd private bucket returns 403 for missing keys (CloudFront has no
@@ -442,7 +466,7 @@ resource "aws_cloudfront_distribution" "site" {
 
   viewer_certificate {
     cloudfront_default_certificate = var.dns_delegated ? null : true
-    acm_certificate_arn            = var.dns_delegated ? aws_acm_certificate_validation.site[0].certificate_arn : null
+    acm_certificate_arn            = var.dns_delegated ? try(aws_acm_certificate_validation.site[0].certificate_arn, null) : null
     ssl_support_method             = var.dns_delegated ? "sni-only" : null
     minimum_protocol_version       = var.dns_delegated ? "TLSv1.2_2021" : null
   }
@@ -452,11 +476,12 @@ resource "aws_cloudfront_distribution" "site" {
 # chat Function URL. Defined here, not in the chat module, so it references the
 # local distribution ARN without a cdn↔chat dependency cycle.
 resource "aws_lambda_permission" "chat_invoke_url" {
+  count                  = local.origin_count
   statement_id           = "AllowCloudFrontInvokeChatUrl"
   action                 = "lambda:InvokeFunctionUrl"
   function_name          = var.chat_function_name
   principal              = "cloudfront.amazonaws.com"
-  source_arn             = aws_cloudfront_distribution.site.arn
+  source_arn             = aws_cloudfront_distribution.site[0].arn
   function_url_auth_type = "AWS_IAM"
 }
 
@@ -468,31 +493,34 @@ resource "aws_lambda_permission" "chat_invoke_url" {
 # this second statement by SourceArn (this distribution) only.
 # https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html
 resource "aws_lambda_permission" "chat_invoke_function" {
+  count         = local.origin_count
   statement_id  = "AllowCloudFrontInvokeChatFunction"
   action        = "lambda:InvokeFunction"
   function_name = var.chat_function_name
   principal     = "cloudfront.amazonaws.com"
-  source_arn    = aws_cloudfront_distribution.site.arn
+  source_arn    = aws_cloudfront_distribution.site[0].arn
 }
 
 # The same two-statement "dual auth" pair for the contact Function URL. Both are
 # required: InvokeFunctionUrl alone validates the OAC signature and then fails
 # authorization with AccessDeniedException.
 resource "aws_lambda_permission" "contact_invoke_url" {
+  count                  = local.origin_count
   statement_id           = "AllowCloudFrontInvokeContactUrl"
   action                 = "lambda:InvokeFunctionUrl"
   function_name          = var.contact_function_name
   principal              = "cloudfront.amazonaws.com"
-  source_arn             = aws_cloudfront_distribution.site.arn
+  source_arn             = aws_cloudfront_distribution.site[0].arn
   function_url_auth_type = "AWS_IAM"
 }
 
 resource "aws_lambda_permission" "contact_invoke_function" {
+  count         = local.origin_count
   statement_id  = "AllowCloudFrontInvokeContactFunction"
   action        = "lambda:InvokeFunction"
   function_name = var.contact_function_name
   principal     = "cloudfront.amazonaws.com"
-  source_arn    = aws_cloudfront_distribution.site.arn
+  source_arn    = aws_cloudfront_distribution.site[0].arn
 }
 
 # --- Access logging ---------------------------------------------------------
@@ -504,11 +532,13 @@ resource "aws_lambda_permission" "contact_invoke_function" {
 # a `/api/chat` 403 is visible even while the 403→404 remap is still masking it
 # for the S3 site paths.
 resource "aws_s3_bucket" "logs" {
+  count  = local.origin_count
   bucket = local.logs_bucket
 }
 
 resource "aws_s3_bucket_public_access_block" "logs" {
-  bucket                  = aws_s3_bucket.logs.id
+  count                   = local.origin_count
+  bucket                  = aws_s3_bucket.logs[0].id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -516,14 +546,16 @@ resource "aws_s3_bucket_public_access_block" "logs" {
 }
 
 resource "aws_s3_bucket_ownership_controls" "logs" {
-  bucket = aws_s3_bucket.logs.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.logs[0].id
   rule {
     object_ownership = "BucketOwnerEnforced"
   }
 }
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
-  bucket = aws_s3_bucket.logs.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.logs[0].id
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
@@ -532,7 +564,8 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "logs" {
-  bucket = aws_s3_bucket.logs.id
+  count  = local.origin_count
+  bucket = aws_s3_bucket.logs[0].id
   rule {
     id     = "expire-logs"
     status = "Enabled"
@@ -550,11 +583,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "logs" {
 # Scoped to this account's delivery sources; no ACL header is required because
 # the bucket is BucketOwnerEnforced.
 data "aws_iam_policy_document" "logs" {
+  count = local.origin_count
   statement {
     sid       = "AWSLogDeliveryWrite"
     effect    = "Allow"
     actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.logs.arn}/*"]
+    resources = ["${aws_s3_bucket.logs[0].arn}/*"]
     principals {
       type        = "Service"
       identifiers = ["delivery.logs.amazonaws.com"]
@@ -574,7 +608,7 @@ data "aws_iam_policy_document" "logs" {
     sid       = "AWSLogDeliveryAclCheck"
     effect    = "Allow"
     actions   = ["s3:GetBucketAcl"]
-    resources = [aws_s3_bucket.logs.arn]
+    resources = [aws_s3_bucket.logs[0].arn]
     principals {
       type        = "Service"
       identifiers = ["delivery.logs.amazonaws.com"]
@@ -593,30 +627,34 @@ data "aws_iam_policy_document" "logs" {
 }
 
 resource "aws_s3_bucket_policy" "logs" {
-  bucket = aws_s3_bucket.logs.id
-  policy = data.aws_iam_policy_document.logs.json
+  count  = local.origin_count
+  bucket = aws_s3_bucket.logs[0].id
+  policy = data.aws_iam_policy_document.logs[0].json
 }
 
 # Standard logging v2 wiring: source (the distribution's ACCESS_LOGS) →
 # destination (the log bucket) → delivery (binds them, sets the S3 layout).
 resource "aws_cloudwatch_log_delivery_source" "cf_access" {
+  count        = local.origin_count
   name         = "jlowe-ai-${var.environment}-cf-access-logs"
   log_type     = "ACCESS_LOGS"
-  resource_arn = aws_cloudfront_distribution.site.arn
+  resource_arn = aws_cloudfront_distribution.site[0].arn
 }
 
 resource "aws_cloudwatch_log_delivery_destination" "cf_access_s3" {
+  count         = local.origin_count
   name          = "jlowe-ai-${var.environment}-cf-access-logs-s3"
   output_format = "json"
 
   delivery_destination_configuration {
-    destination_resource_arn = aws_s3_bucket.logs.arn
+    destination_resource_arn = aws_s3_bucket.logs[0].arn
   }
 }
 
 resource "aws_cloudwatch_log_delivery" "cf_access" {
-  delivery_source_name     = aws_cloudwatch_log_delivery_source.cf_access.name
-  delivery_destination_arn = aws_cloudwatch_log_delivery_destination.cf_access_s3.arn
+  count                    = local.origin_count
+  delivery_source_name     = aws_cloudwatch_log_delivery_source.cf_access[0].name
+  delivery_destination_arn = aws_cloudwatch_log_delivery_destination.cf_access_s3[0].arn
 
   s3_delivery_configuration {
     suffix_path                 = "cloudfront/{DistributionId}/{yyyy}/{MM}/{dd}/{HH}"
@@ -650,9 +688,16 @@ resource "aws_route53_record" "alias" {
   dynamic "alias" {
     for_each = local.serve_external ? [] : [1]
     content {
-      name                   = aws_cloudfront_distribution.site.domain_name
-      zone_id                = aws_cloudfront_distribution.site.hosted_zone_id
+      name                   = try(aws_cloudfront_distribution.site[0].domain_name, null)
+      zone_id                = try(aws_cloudfront_distribution.site[0].hosted_zone_id, null)
       evaluate_target_health = false
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.serve_origin || local.serve_external
+      error_message = "serve_origin = false requires apex_external_ipv4 so the hostname keeps an A record."
     }
   }
 }
@@ -682,9 +727,16 @@ resource "aws_route53_record" "www_alias" {
   dynamic "alias" {
     for_each = local.serve_external ? [] : [1]
     content {
-      name                   = aws_cloudfront_distribution.site.domain_name
-      zone_id                = aws_cloudfront_distribution.site.hosted_zone_id
+      name                   = try(aws_cloudfront_distribution.site[0].domain_name, null)
+      zone_id                = try(aws_cloudfront_distribution.site[0].hosted_zone_id, null)
       evaluate_target_health = false
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.serve_origin || local.serve_external
+      error_message = "serve_origin = false requires apex_external_ipv4 so the hostname keeps an A record."
     }
   }
 }

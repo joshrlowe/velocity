@@ -3,6 +3,13 @@ domain_name    = "dev.jlowe.ai"
 dns_delegated  = true # delegated to Route53 — enables dev.jlowe.ai + ACM
 robots_noindex = true
 
+# 2026-12: stop serving Velocity on this hostname. The A record points at the
+# same Vercel anycast address prod uses (envs/prod.tfvars). The dev git branch
+# of jlowe.ai is assigned to dev.jlowe.ai in the Vercel project. Origins in
+# this state are destroyed; the prod state is not applied.
+serve_origin       = false
+apex_external_ipv4 = "76.76.21.21"
+
 # Debug lever: let the chat Lambda origin's real 403 reach the viewer + access
 # logs instead of being remapped to the S3 /404.html page. Safe on the
 # noindex'd dev host; prod keeps the default (true).
