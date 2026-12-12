@@ -5,6 +5,7 @@ data "aws_route53_zone" "primary" {
 }
 
 module "waf" {
+  count  = var.serve_origin ? 1 : 0
   source = "../modules/waf"
 
   environment        = var.environment
@@ -25,6 +26,7 @@ module "cdn" {
   zone_id            = data.aws_route53_zone.primary.zone_id
   dns_delegated      = var.dns_delegated
   apex_external_ipv4 = var.apex_external_ipv4
+  serve_origin       = var.serve_origin
   robots_noindex     = var.robots_noindex
 
   # dev sets this false to un-mask the chat origin's real 403 while debugging.
@@ -32,21 +34,25 @@ module "cdn" {
 
   # /api/chat* origin + the CloudFront→FunctionURL invoke permission live here
   # (cdn depends on chat one-way; chat no longer references cdn → no cycle).
-  chat_function_url_host = module.chat.function_url_host
-  chat_function_name     = module.chat.function_name
+  # try() so a retired origin (module count 0) does not index an empty module.
+  # Prod still resolves these to the real hosts; the distribution is absent
+  # when serve_origin is false, so the placeholders are unused.
+  chat_function_url_host = try(module.chat[0].function_url_host, "origin-disabled.invalid")
+  chat_function_name     = try(module.chat[0].function_name, "origin-disabled")
 
   # Same arrangement for /api/contact* → the buffered contact Lambda.
-  contact_function_url_host = module.contact.function_url_host
-  contact_function_name     = module.contact.function_name
+  contact_function_url_host = try(module.contact[0].function_url_host, "origin-disabled.invalid")
+  contact_function_name     = try(module.contact[0].function_name, "origin-disabled")
 
   # Edge WAF association (CLOUDFRONT-scope Web ACL ARN).
-  waf_web_acl_arn = module.waf.web_acl_arn
+  waf_web_acl_arn = try(module.waf[0].web_acl_arn, null)
 
   # Bump in <env>.tfvars to force a fresh ACM certificate.
   cert_serial = var.cert_serial
 }
 
 module "chat" {
+  count  = var.serve_origin ? 1 : 0
   source = "../modules/chat"
 
   environment            = var.environment
@@ -55,12 +61,13 @@ module "chat" {
   calcom_username        = var.calcom_username
   calcom_event_type_slug = var.calcom_event_type_slug
 
-  digest_from_address = module.contact.from_address
+  digest_from_address = try(module.contact[0].from_address, "disabled@example.com")
   digest_to_address   = var.contact_recipient_email
-  ses_identity_arn    = module.contact.sender_identity_arn
+  ses_identity_arn    = try(module.contact[0].sender_identity_arn, "arn:aws:ses:us-east-1:000000000000:identity/disabled")
 }
 
 module "contact" {
+  count  = var.serve_origin ? 1 : 0
   source = "../modules/contact"
 
   environment     = var.environment
@@ -91,8 +98,8 @@ module "alarms" {
   source = "../modules/alarms"
 
   environment                = var.environment
-  lambda_function_name       = module.chat.function_name
-  cloudfront_distribution_id = module.cdn.distribution_id
+  lambda_function_name       = try(module.chat[0].function_name, "origin-disabled")
+  cloudfront_distribution_id = coalesce(module.cdn.distribution_id, "origin-disabled")
 
   ops_alert_emails = var.ops_alert_emails
   # Reuse the budgets topic when budgets are on, so cost + ops alerts share a

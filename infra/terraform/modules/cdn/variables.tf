@@ -24,6 +24,18 @@ variable "dns_delegated" {
   default     = false
 }
 
+variable "serve_origin" {
+  description = <<-EOT
+    When true (default), this module serves the hostname from S3 and CloudFront.
+    When false, those origins are not created and the hostname must be an A
+    record to apex_external_ipv4 (the v1 site on Vercel). Prod stays true.
+    Dev sets false so a dev apply deletes the Velocity edge without deleting
+    the Route53 name.
+  EOT
+  type        = bool
+  default     = true
+}
+
 variable "apex_external_ipv4" {
   description = <<-EOT
     When set, the apex and www A records point at this IPv4 address instead of
